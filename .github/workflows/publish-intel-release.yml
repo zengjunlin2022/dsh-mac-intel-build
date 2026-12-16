@@ -1,0 +1,79 @@
+name: Publish verified Intel DMG to Releases
+on:
+  workflow_run:
+    workflows: [Build DeepSeek Harness for Intel Mac]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Intel build run ID
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: intel-release-${{ github.event.workflow_run.id || inputs.build_run_id }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.build_run_id }}
+    steps:
+      - name: Verify successful trusted build and publish its DMG
+        shell: bash
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          run="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")"
+          jq -e --arg repo "$GH_REPO" '
+            .conclusion=="success" and .head_branch=="main" and
+            .head_repository.full_name==$repo and
+            .path==".github/workflows/build-intel-dmg.yml" and
+            (.event=="push" or .event=="workflow_dispatch")' <<< "$run" >/dev/null
+          target="$(jq -er .head_sha <<< "$run")"
+          [[ "$target" =~ ^[0-9a-f]{40}$ ]]
+          artifact="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" | jq -er '
+            [.artifacts[] | select(.expired==false and (.name|startswith("deepseek-harness-dsh-v")) and (.name|endswith("-mac-intel")))] |
+            if length==1 then .[0].name else error("Expected exactly one Intel artifact") end')"
+          [[ "$artifact" =~ ^deepseek-harness-dsh-v([0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)\.[0-9]+)?)-mac-intel$ ]]
+          version="${BASH_REMATCH[1]}"
+          tag="intel-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+          stage="$(mktemp -d)"
+          gh run download "$RUN_ID" --name "$artifact" --dir "$stage"
+          cd "$stage"
+          dmg="deepseek-harness-$version-mac-x64-unsigned.dmg"
+          test -s "$dmg"
+          test -f SHA256SUMS.txt
+          test -f SOURCE_COMMIT.txt
+          sha="$(sha256sum "$dmg" | cut -d ' ' -f1)"
+          grep -Fx -- "$sha  $dmg" SHA256SUMS.txt >/dev/null
+          source_commit="$(cat SOURCE_COMMIT.txt)"
+          [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]
+          if [ "$version" = 0.3.0-rc.3 ]; then
+            test "$source_commit" = 181d6850adc0aee018af2e4d66def7f42f23e3be
+          fi
+          printf '%s  %s\n' "$sha" "$dmg" > SHA256SUMS.txt
+          cat > release-notes.md <<EOF
+          Unofficial Intel macOS (x86_64) build from the official DeepSeek Harness tag dsh-v$version.
+
+          - Upstream source commit: $source_commit
+          - Build run: https://github.com/$GH_REPO/actions/runs/$RUN_ID
+          - Not notarized by Apple; not a DeepSeek official binary.
+          - Verify the included SHA256SUMS.txt before installing.
+          EOF
+          flags=()
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" "$dmg" SHA256SUMS.txt SOURCE_COMMIT.txt \
+            --target "$target" --title "DeepSeek Harness $version for Intel Mac" \
+            --notes-file release-notes.md "${flags[@]}"
