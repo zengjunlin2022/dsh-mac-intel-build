@@ -1,0 +1,61 @@
+name: Diagnose rc.5 Intel Office
+on:
+  push:
+    branches: ['diagnostics/rc5-intel-office-20261224']
+    paths: ['.github/workflows/diagnose-rc5-intel-office.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose-office:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: refs/tags/dsh-v0.3.0-rc.5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.3'
+      - name: Diagnose Office steps without publishing
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "42235f1263a2e7bd2e07617d27f498dcbb77a261"
+          test "$(uname -m)" = x86_64
+          test "$(git describe --tags --exact-match)" = dsh-v0.3.0-rc.5
+          sw_vers
+          sysctl hw.ncpu hw.memsize
+          node --version
+          pinned="$(node -p "require('./package.json').packageManager.split('@')[1]")"
+          test "$pinned" = 11.28.5
+          npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$pinned"
+          test "$(pnpm --version)" = "$pinned"
+          sdk="$(xcrun --show-sdk-path)"
+          if [ -f "$sdk/usr/include/c++/v1/algorithm" ]; then
+            export CPLUS_INCLUDE_PATH="$sdk/usr/include/c++/v1${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+          fi
+          pnpm install --frozen-lockfile
+          pnpm run package:desktop:mac:x64:unsigned --check
+          # Temporary instrumentation in the official source checkout only.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          patches = json.loads(r'''[["apps/desktop/scripts/smoke-runtime.ts",[["  root: string, node: string, runtime: DesktopRuntimeDescriptor, environment: NodeJS.ProcessEnv, resourcesRuntime: string,\n): Promise<void>","  root: string, node: string, runtime: DesktopRuntimeDescriptor, environment: NodeJS.ProcessEnv, resourcesRuntime: string,\n  diagnosticTimeoutMs?: number,\n): Promise<void>"],["ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke-office-operations/' + input.extension,\n      async handler(_request, response) {\n        try {\n          const bytes = Buffer.from(input.bytes, 'base64')\n          const source = (operation) => ({ key: 'desktop-smoke-' + operation + '-' + input.extension, version: 'fixture', bytes: bytes.length,\n            async read() { return { bytes, version: 'fixture' } } })\n          const rendered = await ctx.officeKit.renderImages({ extension: input.extension, source: source('images'),\n            maxImages: 4, maxPixels: 16777216, maxDimension: 8192, maxBytes: 64 * 1024 * 1024 })\n          const format = { docx: 'odt', xlsx: 'ods', pptx: 'odp' }[input.extension]\n          const converted = await ctx.officeKit.convertTo({ extension: input.extension, format,\n            source: source('convert'), output: { owner: 'desktop-smoke', name: 'converted.' + format } })\n          const recalculated = input.extension === 'xlsx'\n            ? await ctx.officeKit.recalculate({ extension: 'xlsx', format: 'xlsx', source: source('recalculate'),\n              output: { owner: 'desktop-smoke', name: 'recalculated.xlsx' } })\n            : undefined\n          response.end(JSON.stringify({\n            images: rendered.images.map(image => Buffer.from(image.png.subarray(0, 8)).toString('hex')),\n            converted: (await readFile(converted.path)).subarray(0, 4).toString('hex'),\n            recalculated: recalculated === undefined ? null : (await readFile(recalculated.path)).subarray(0, 4).toString('hex'),\n          }))\n        } catch (error) {\n          response.statusCode = 500\n          response.end(inspect(error, { depth: 5 }))\n        }\n      } }))\n","ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/desktop-smoke-office-operations/' + input.extension,\n      async handler(_request, response) {\n        const timings = []\n        async function timed(name, action) {\n          const start = performance.now()\n          try {\n            const result = await action()\n            timings.push({ name, status: 'ok', ms: Math.round(performance.now() - start) })\n            return result\n          } catch (error) {\n            timings.push({ name, status: 'error', ms: Math.round(performance.now() - start), code: error?.code, message: String(error) })\n            throw error\n          }\n        }\n        try {\n          const bytes = Buffer.from(input.bytes, 'base64')\n          const source = (operation) => ({ key: 'desktop-smoke-' + operation + '-' + input.extension, version: 'fixture', bytes: bytes.length,\n            async read() { return { bytes, version: 'fixture' } } })\n          const rendered = await timed('renderImages', () => ctx.officeKit.renderImages({ extension: input.extension, source: source('images'),\n            maxImages: 4, maxPixels: 16777216, maxDimension: 8192, maxBytes: 64 * 1024 * 1024 }))\n          const format = { docx: 'odt', xlsx: 'ods', pptx: 'odp' }[input.extension]\n          const converted = await timed('convertTo:' + format, () => ctx.officeKit.convertTo({ extension: input.extension, format,\n            source: source('convert'), output: { owner: 'desktop-smoke', name: 'converted.' + format } }))\n          const recalculated = input.extension === 'xlsx'\n            ? await timed('recalculate:xlsx', () => ctx.officeKit.recalculate({ extension: 'xlsx', format: 'xlsx', source: source('recalculate'),\n              output: { owner: 'desktop-smoke', name: 'recalculated.xlsx' } }))\n            : undefined\n          response.end(JSON.stringify({\n            timings,\n            images: rendered.images.map(image => Buffer.from(image.png.subarray(0, 8)).toString('hex')),\n            converted: (await readFile(converted.path)).subarray(0, 4).toString('hex'),\n            recalculated: recalculated === undefined ? null : (await readFile(recalculated.path)).subarray(0, 4).toString('hex'),\n          }))\n        } catch (error) {\n          response.statusCode = 500\n          response.end(JSON.stringify({ timings, error: inspect(error, { depth: 5 }) }))\n        }\n      } }))\n"],["    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: webserver\\n  config:\\n    host: 127.0.0.1\\n    port: 0\\n')","    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: webserver\\n  config:\\n    host: 127.0.0.1\\n    port: 0\\n' + (diagnosticTimeoutMs === undefined ? '' : '- id: office-kit\\n  config:\\n    timeoutMs: ' + diagnosticTimeoutMs + '\\n'))\n    console.log('OFFICE_DIAG_PROFILE timeoutMs=' + (diagnosticTimeoutMs ?? 60000))"],["      const converted = await fetch(new URL(`/desktop-smoke-office/${extension}`, ready.url), {\n        headers: { cookie }, signal: AbortSignal.timeout(120_000),\n      })","      const started = performance.now()\n      const converted = await fetch(new URL(`/desktop-smoke-office/${extension}`, ready.url), {\n        headers: { cookie }, signal: AbortSignal.timeout(diagnosticTimeoutMs === undefined ? 120_000 : 240_000),\n      })\n      console.log('OFFICE_DIAG_PDF ' + JSON.stringify({ extension, status: converted.status, ms: Math.round(performance.now() - started) }))"],["        headers: { cookie }, signal: AbortSignal.timeout(240_000),\n      })\n      if (!operations.ok) throw new Error(`desktop runtime: ${extension} Office operations failed: ${await operations.text()}`)\n      const result = await operations.json() as { images: string[]; converted: string; recalculated: string | null }","        headers: { cookie }, signal: AbortSignal.timeout(diagnosticTimeoutMs === undefined ? 240_000 : 660_000),\n      })\n      const operationBody = await operations.text()\n      console.log('OFFICE_DIAG_OPS ' + JSON.stringify({ extension, status: operations.status, body: JSON.parse(operationBody) }))\n      if (!operations.ok) throw new Error(`desktop runtime: ${extension} Office operations failed: ${operationBody}`)\n      const result = JSON.parse(operationBody) as { images: string[]; converted: string; recalculated: string | null }"]]],["apps/desktop/scripts/smoke-prepared-runtime.ts",[["    await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime)","    try {\n      await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime)\n    } catch (error) {\n      if (/Office operations failed|conversion failed/.test(String(error)) && /timed out/i.test(String(error))) {\n        console.log('OFFICE_DIAG_BASELINE_FAILED ' + String(error))\n        console.log('OFFICE_DIAG_EXTENDED_BEGIN fresh profile; 180000 ms; diagnostic only')\n        try {\n          await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime, 180_000)\n          console.log('OFFICE_DIAG_EXTENDED_PASSED (baseline failure preserved)')\n        } catch (extendedError) {\n          console.error('OFFICE_DIAG_EXTENDED_FAILED ' + String(extendedError))\n        }\n      }\n      throw error\n    }"]]]]''')
+          for filename, pairs in patches:
+              path = Path(filename)
+              src = path.read_text()
+              for old, new in pairs:
+                  if src.count(old) != 1:
+                      raise RuntimeError(f"Patch anchor mismatch in {filename}")
+                  src = src.replace(old, new, 1)
+              path.write_text(src)
+          PY
+          git diff --check
+          git diff --stat
+          echo 'OFFICE_DIAG_BEGIN: same official build, baseline deadline unchanged'
+          pnpm run package:desktop:mac:x64:unsigned
+          echo 'OFFICE_DIAG_BASELINE_FULL_PASS: diagnostic only, no artifact or release'
