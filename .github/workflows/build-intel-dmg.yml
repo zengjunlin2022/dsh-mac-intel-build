@@ -7,7 +7,7 @@ on:
     inputs:
       dsh_tag:
         description: Official DeepSeek Harness release tag
-        default: dsh-v0.3.0-rc.3
+        default: dsh-v0.4.0-rc.1
         required: true
         type: string
 permissions:
@@ -15,9 +15,9 @@ permissions:
 jobs:
   build-intel-dmg:
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
-      DSH_TAG: ${{ inputs.dsh_tag || 'dsh-v0.3.0-rc.3' }}
+      DSH_TAG: ${{ inputs.dsh_tag || 'dsh-v0.4.0-rc.1' }}
     steps:
       - name: Validate release tag and architecture
         shell: bash
@@ -41,6 +41,9 @@ jobs:
           if [ "$DSH_TAG" = dsh-v0.3.0-rc.3 ]; then
             test "$(git rev-parse HEAD)" = 181d6850adc0aee018af2e4d66def7f42f23e3be
           fi
+          if [ "$DSH_TAG" = dsh-v0.4.0-rc.1 ]; then
+            test "$(git rev-parse HEAD)" = a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+          fi
           pinned="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           [[ "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$pinned"
@@ -51,6 +54,24 @@ jobs:
           fi
           pnpm install --frozen-lockfile
           pnpm run package:desktop:mac:x64:unsigned --check
+          # Preserve the complete upstream check and package command. CI has
+          # intermittent Office engine timeouts at different validation stages.
+          set -o pipefail
+          if [ "$DSH_TAG" = dsh-v0.4.0-rc.1 ]; then
+            export DSH_GATE_CONCURRENCY=2
+          fi
+          log="$RUNNER_TEMP/dsh-intel-package-attempt1.log"
+          if pnpm run package:desktop:mac:x64:unsigned 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          if [ "$DSH_TAG" != dsh-v0.4.0-rc.1 ] || ! grep -Eq 'Error: desktop runtime: xlsx (conversion failed|Office operations failed): OfficeKitError: LibreOffice conversion timed out\.' "$log"; then
+            echo "::error::Build failed outside the rc.1 Office timeout recovery condition"
+            exit 1
+          fi
+          echo "::warning::Known intermittent rc.1 XLSX Office timeout; retrying the entire unchanged package command once after a short cooldown"
+          git diff --quiet
+          test "$(git rev-parse HEAD)" = a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+          sleep 20
           pnpm run package:desktop:mac:x64:unsigned
       - name: Verify and stage the DMG
         working-directory: source
